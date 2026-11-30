@@ -11,7 +11,7 @@ class ExclusiveClips(ControlSurface):
     def __init__(self, c_instance):
         super(ExclusiveClips, self).__init__(c_instance)
         self._track_listeners = []
-        self._pending = False
+        self._launched_tracks = []
         self.song().add_tracks_listener(self._on_tracks_changed)
         self._on_tracks_changed()
         self.log_message("ExclusiveClips loaded")
@@ -44,19 +44,34 @@ class ExclusiveClips(ControlSurface):
         self._track_listeners = []
 
     def _on_fired_slot_changed(self, track):
-        if track.fired_slot_index < 0 or self._pending:
+        if track.fired_slot_index < 0:
             return
         # Live forbids changing the song from inside a listener callback, and
         # deferring lets a whole scene launch register before we act on it.
-        self._pending = True
-        self.schedule_message(1, self._stop_other_tracks)
+        # All tracks launched before the deferred call runs are kept playing.
+        if not self._launched_tracks:
+            self.schedule_message(1, self._stop_other_tracks)
+        self._launched_tracks.append(track)
 
     def _stop_other_tracks(self):
-        self._pending = False
+        launched = self._launched_tracks
+        self._launched_tracks = []
+        # If the new clip already started (short quantization), a quantized stop
+        # would only land on the next boundary, so stop the others right away.
+        already_started = any(
+            t.fired_slot_index == -1 and t.playing_slot_index >= 0
+            for t in launched
+        )
+        launched_ptrs = set(t._live_ptr for t in launched)
         for track in self.song().tracks:
-            if track.is_foldable:
+            if track.is_foldable or track._live_ptr in launched_ptrs:
                 continue
-            # Leave tracks that just had a clip launched (incl. scene launches)
-            # and tracks that aren't playing anything.
-            if track.fired_slot_index == -1 and track.playing_slot_index >= 0:
-                track.stop_all_clips()
+            # Stop playing clips and cancel pending launches on other tracks.
+            if track.playing_slot_index >= 0 or track.fired_slot_index >= 0:
+                self._stop_track(track, quantized=not already_started)
+
+    def _stop_track(self, track, quantized):
+        try:
+            track.stop_all_clips(quantized)
+        except Exception:
+            track.stop_all_clips()
